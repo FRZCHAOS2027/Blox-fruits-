@@ -1,0 +1,1483 @@
+-- ================================
+--  Blox Fruits: Fruit Farmer (v8.8)
+--  - Сервер-хоп через HTTP API (games.roblox.com + porry.store)
+--  - Телепорт через __ServerBrowser:InvokeServer("teleport", jobId)
+-- ================================
+
+local Players = game:GetService("Players")
+local UIS     = game:GetService("UserInputService")
+local RS      = game:GetService("ReplicatedStorage")
+local Stats   = game:GetService("Stats")
+local Tween   = game:GetService("TweenService")
+local Http    = game:GetService("HttpService")
+local player  = Players.LocalPlayer
+local pgui    = player:WaitForChild("PlayerGui")
+
+local CREATOR = "FERZ_SOLO"
+local CFG_FILE = "FERZ_SOLO_cfg.json"
+
+local PARTICLE_STYLE = "hearts"
+local ESP_COLOR = Color3.fromRGB(180, 80, 255)
+local ESP_ENABLED_DEFAULT = true
+
+local cfg = {
+    enabled         = true,
+    autoStorage     = true,
+    respawnEstimate = 75,
+    maxPerFruit     = 4,
+    refreshOwnedSec = 10,
+    antiAfk         = true,
+    stopInCombat    = true,
+    stopLowHp       = true,
+    stopLowHpPct    = 30,
+    adminCheck      = true,
+    autoHop         = true,
+    hopDelay        = 8,
+    hopScanTime     = 0.8,
+    esp             = ESP_ENABLED_DEFAULT,
+}
+
+local lastEmptyAt = os.clock()
+local fruitSeenAt = nil
+local setStatus = function() end
+
+local ownedCount = {}
+local lastOwnedRefresh = 0
+local isPaused = false
+local pauseReason = ""
+local lastHopTime = 0
+local visitedServers = {}
+local hopInProgress = false
+
+-- ================================
+--  КОНФИГ
+-- ================================
+local function loadConfig()
+    if not readfile or not isfile or not isfile(CFG_FILE) then return end
+    local ok, data = pcall(function() return readfile(CFG_FILE) end)
+    if not ok or not data then return end
+    local okJson, decoded = pcall(function() return Http:JSONDecode(data) end)
+    if not okJson or type(decoded) ~= "table" then return end
+    for k, v in pairs(decoded) do
+        if cfg[k] ~= nil then cfg[k] = v end
+    end
+end
+
+local function saveConfig()
+    if not writefile then return end
+    local data = Http:JSONEncode(cfg)
+    pcall(function() writefile(CFG_FILE, data) end)
+end
+
+loadConfig()
+
+local FRUIT_INTERNAL = {
+    ["Rocket"] = "Rocket-Rocket", ["Spin"] = "Spin-Spin",
+    ["Chop"] = "Chop-Chop", ["Spring"] = "Spring-Spring",
+    ["Bomb"] = "Bomb-Bomb", ["Smoke"] = "Smoke-Smoke",
+    ["Spike"] = "Spike-Spike", ["Flame"] = "Flame-Flame",
+    ["Falcon"] = "Falcon-Falcon", ["Ice"] = "Ice-Ice",
+    ["Sand"] = "Sand-Sand", ["Dark"] = "Dark-Dark",
+    ["Diamond"] = "Diamond-Diamond", ["Light"] = "Light-Light",
+    ["Rubber"] = "Rubber-Rubber", ["Barrier"] = "Barrier-Barrier",
+    ["Ghost"] = "Ghost-Ghost", ["Magma"] = "Magma-Magma",
+    ["Quake"] = "Quake-Quake", ["Buddha"] = "Buddha-Buddha",
+    ["Love"] = "Love-Love", ["Spider"] = "Spider-Spider",
+    ["Sound"] = "Sound-Sound", ["Phoenix"] = "Phoenix-Phoenix",
+    ["Portal"] = "Portal-Portal", ["Rumble"] = "Rumble-Rumble",
+    ["Pain"] = "Pain-Pain", ["Blizzard"] = "Blizzard-Blizzard",
+    ["Gravity"] = "Gravity-Gravity", ["Mammoth"] = "Mammoth-Mammoth",
+    ["T-Rex"] = "T-Rex-T-Rex", ["Dough"] = "Dough-Dough",
+    ["Shadow"] = "Shadow-Shadow", ["Venom"] = "Venom-Venom",
+    ["Control"] = "Control-Control", ["Spirit"] = "Spirit-Spirit",
+    ["Dragon"] = "Dragon-Dragon", ["Leopard"] = "Leopard-Leopard",
+    ["Kitsune"] = "Kitsune-Kitsune", ["Gas"] = "Gas-Gas",
+    ["Yeti"] = "Yeti-Yeti", ["Paw"] = "Paw-Paw",
+    ["Soul"] = "Soul-Soul", ["Creation"] = "Creation-Creation",
+}
+
+local function normalizeFruitName(name)
+    return (name:gsub("%s*Fruit$", ""))
+end
+
+local function hasAdminInServer()
+    local adminWords = {"admin", "mod", "owner", "dev", "fruit"}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= player then
+            local name = plr.Name:lower()
+            local display = (plr.DisplayName or ""):lower()
+            for _, w in ipairs(adminWords) do
+                if string.find(name, w, 1, true) or string.find(display, w, 1, true) then
+                    return true, plr.Name
+                end
+            end
+        end
+    end
+    return false, nil
+end
+
+local function refreshOwnedFruits()
+    local remotes = RS:FindFirstChild("Remotes")
+    local commF = remotes and remotes:FindFirstChild("CommF_")
+    if not commF then return end
+    local ok, res = pcall(function() return commF:InvokeServer("GetFruits") end)
+    if not ok or type(res) ~= "table" then return end
+    local newCount = {}
+    for _, entry in ipairs(res) do
+        local rawName = type(entry) == "table" and entry.Name or entry
+        if type(rawName) == "string" then
+            local base = rawName:match("^([^%-]+)")
+            if base then newCount[base] = (newCount[base] or 0) + 1 end
+        end
+    end
+    ownedCount = newCount
+    lastOwnedRefresh = os.clock()
+end
+
+local function isLimitReached(baseName)
+    if os.clock() - lastOwnedRefresh > cfg.refreshOwnedSec then refreshOwnedFruits() end
+    return (ownedCount[baseName] or 0) >= cfg.maxPerFruit
+end
+
+local function isOwnedByPlayer(obj)
+    local p = obj
+    while p do
+        if p:IsA("Player") then return true end
+        if p:IsA("Model") and p:FindFirstChildOfClass("Humanoid") then return true end
+        p = p.Parent
+    end
+    return false
+end
+
+local function isMyFruit(obj)
+    local p = obj
+    while p do
+        if p == player or p == player.Character then return true end
+        if p.Name == "Backpack" and p.Parent == player then return true end
+        p = p.Parent
+    end
+    return false
+end
+
+local function isFruitObject(obj)
+    if not obj:IsA("Tool") then return false end
+    local base = normalizeFruitName(obj.Name)
+    if FRUIT_INTERNAL[base] then return true end
+    if string.find(obj.Name, "Fruit") then return true end
+    local prompt = obj:FindFirstChildWhichIsA("ProximityPrompt", true)
+    if prompt then
+        local action = (prompt.ActionText or ""):lower()
+        if string.find(action, "pick") then return true end
+    end
+    return false
+end
+
+local function findFruit()
+    for _, obj in ipairs(game.Workspace:GetDescendants()) do
+        if obj:IsA("Tool") and isFruitObject(obj) then
+            if not isOwnedByPlayer(obj) and not isMyFruit(obj) then
+                local base = normalizeFruitName(obj.Name)
+                if not isLimitReached(base) then
+                    local prompt = obj:FindFirstChildWhichIsA("ProximityPrompt", true)
+                    return obj, prompt
+                end
+            end
+        end
+        if obj:IsA("ProximityPrompt") then
+            local action = (obj.ActionText or ""):lower()
+            if string.find(action, "pick") then
+                local model = obj:FindFirstAncestorOfClass("Model") or obj:FindFirstAncestorOfClass("Tool")
+                if model and not isOwnedByPlayer(model) and not isMyFruit(model) then
+                    local base = normalizeFruitName(model.Name)
+                    if not isLimitReached(base) then return model, obj end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function unequipAll()
+    local char = player.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if hum then pcall(function() hum:UnequipTools() end) end
+end
+
+local function fruitGone(fruit)
+    if not fruit then return true end
+    if not fruit.Parent then return true end
+    if not fruit:IsDescendantOf(game.Workspace) then return true end
+    return false
+end
+
+local function findFruitTool(baseName)
+    local bp = player:FindFirstChild("Backpack")
+    if bp then
+        for _, item in ipairs(bp:GetChildren()) do
+            if item:IsA("Tool") and normalizeFruitName(item.Name) == baseName then return item end
+        end
+    end
+    if player.Character then
+        for _, item in ipairs(player.Character:GetChildren()) do
+            if item:IsA("Tool") and normalizeFruitName(item.Name) == baseName then return item end
+        end
+    end
+    if typeof(getnilinstances) == "function" then
+        for _, obj in ipairs(getnilinstances()) do
+            if obj:IsA("Tool") and normalizeFruitName(obj.Name) == baseName then return obj end
+        end
+    end
+    return nil
+end
+
+local function collectFruit(fruit, prompt)
+    local char = player.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+    local pos
+    if fruit:IsA("Tool") and fruit:FindFirstChild("Handle") then pos = fruit.Handle.Position
+    elseif fruit:IsA("Model") then pos = fruit:GetPivot().Position
+    elseif fruit:IsA("BasePart") then pos = fruit.Position end
+    if pos then
+        local target = pos + Vector3.new(0, 3, 0)
+        root.CFrame = CFrame.new(root.Position:Lerp(target, 0.33))
+        task.wait(0.1)
+        root.CFrame = CFrame.new(root.Position:Lerp(target, 0.66))
+        task.wait(0.1)
+        root.CFrame = CFrame.new(target)
+        task.wait(0.2)
+    end
+    if not prompt then prompt = fruit:FindFirstChildWhichIsA("ProximityPrompt", true) end
+    if prompt then
+        if typeof(fireproximityprompt) == "function" then
+            pcall(fireproximityprompt, prompt)
+            task.wait(0.25)
+            pcall(fireproximityprompt, prompt)
+        else
+            local old = prompt.HoldDuration
+            pcall(function() prompt.HoldDuration = 0 end)
+            pcall(function() prompt:InputHoldBegin(); task.wait(0.1); prompt:InputHoldEnd() end)
+            task.wait(0.1)
+            pcall(function() prompt.HoldDuration = old end)
+        end
+    end
+    task.wait(0.3)
+    if not fruitGone(fruit) and typeof(firetouchinterest) == "function" then
+        local touchPart = fruit:IsA("Tool") and fruit:FindFirstChild("Handle") or fruit
+        if touchPart and touchPart:IsA("BasePart") then
+            for _ = 1, 2 do
+                pcall(firetouchinterest, root, touchPart, 0); task.wait()
+                pcall(firetouchinterest, root, touchPart, 1); task.wait()
+            end
+        end
+    end
+end
+
+local function tryStoreFruit(baseName, tool)
+    local remotes = RS:FindFirstChild("Remotes")
+    if not remotes then return false, "Нет папки Remotes" end
+    local commF = remotes:FindFirstChild("CommF_")
+    if not commF then return false, "Нет CommF_" end
+    if not tool then return false, "Tool не найден" end
+    local internal = FRUIT_INTERNAL[baseName] or (baseName .. "-" .. baseName)
+    local ok, res = pcall(function() return commF:InvokeServer("StoreFruit", internal, tool) end)
+    if not ok then
+        warn("[FruitFarmer] StoreFruit ошибка:", res)
+        return false, tostring(res)
+    end
+    warn("[FruitFarmer] StoreFruit вызван:", internal, "->", tostring(res))
+    if res == true then ownedCount[baseName] = (ownedCount[baseName] or 0) + 1 end
+    return res == true, res
+end
+
+local function collectAndConfirm(fruit, prompt)
+    local baseName = normalizeFruitName(fruit.Name)
+    collectFruit(fruit, prompt)
+    local waited = 0
+    while waited < 8 do
+        task.wait(0.5); waited = waited + 0.5
+        local tool = findFruitTool(baseName)
+        if tool then
+            if cfg.autoStorage then
+                unequipAll(); task.wait(0.2)
+                tool = findFruitTool(baseName) or tool
+            end
+            local stored = tryStoreFruit(baseName, tool)
+            if stored then setStatus("Фрукт в Treasure: " .. baseName)
+            else setStatus("Tool найден, но Store не сработал: " .. baseName) end
+            return true
+        end
+        if fruitGone(fruit) then setStatus("Фрукт подобран"); return true end
+    end
+    if cfg.autoStorage then unequipAll() end
+    setStatus("Фрукт не подобрался — пробуем ещё")
+    return false
+end
+
+-- ================================
+--  СПИСОК СЕРВЕРОВ ЧЕРЕЗ HTTP API
+-- ================================
+local function getServerListFromRobloxApi()
+    local url = "https://games.roblox.com/v1/games/" .. game.PlaceId .. "/servers/Public?sortOrder=Asc&limit=100"
+    local ok, body = pcall(function() return game:HttpGet(url) end)
+    if not ok or not body then
+        warn("[FruitFarmer] Roblox API: ошибка запроса")
+        return {}
+    end
+    local okJson, data = pcall(function() return Http:JSONDecode(body) end)
+    if not okJson or not data or not data.data then
+        warn("[FruitFarmer] Roblox API: ошибка парсинга")
+        return {}
+    end
+    return data.data
+end
+
+local function getServerListFromPorru()
+    local url = "https://hostserver.porry.store/?placeId=" .. game.PlaceId
+    local ok, body = pcall(function() return game:HttpGet(url) end)
+    if not ok or not body then
+        warn("[FruitFarmer] porry.store: ошибка запроса")
+        return {}
+    end
+    local okJson, data = pcall(function() return Http:JSONDecode(body) end)
+    if not okJson or not data then
+        warn("[FruitFarmer] porry.store: ошибка парсинга")
+        return {}
+    end
+    if type(data) == "table" and data.data then
+        return data.data
+    end
+    return data
+end
+
+local function normalizeServerList(list)
+    local out = {}
+    if type(list) ~= "table" then return out end
+    for _, s in ipairs(list) do
+        if type(s) == "table" then
+            local id = s.id or s.JobId or s.jobId or s.Job
+            local playing = s.playing or s.Count or s.count or 0
+            local maxPlayers = s.maxPlayers or s.MaxPlayers or 12
+            if id and id ~= game.JobId then
+                local p = tonumber(playing) or 0
+                local m = tonumber(maxPlayers) or 12
+                if p < m - 1 then
+                    table.insert(out, { id = id, playing = p, maxPlayers = m })
+                end
+            end
+        end
+    end
+    return out
+end
+
+local function serverHop()
+    if hopInProgress then return false end
+    if not cfg.autoHop then
+        setStatus("Auto-hop выключен")
+        return false
+    end
+    local now = os.clock()
+    local cd = cfg.hopDelay - (now - lastHopTime)
+    if cd > 0 then
+        setStatus(("Кулдаун хопа — ждём %.1f сек"):format(cd))
+        task.wait(cd)
+    end
+    local sb = RS:FindFirstChild("__ServerBrowser")
+    if not sb then
+        warn("[FruitFarmer] __ServerBrowser не найден — ретрай через 1 сек")
+        setStatus("__ServerBrowser не найден — ретрай")
+        task.wait(1)
+        return false
+    end
+    local char = player.Character
+    if char and char:GetAttribute("InCombat") then
+        setStatus("В бою — нельзя хопать")
+        warn("[FruitFarmer] InCombat — пропуск хопа")
+        return false
+    end
+
+    hopInProgress = true
+    warn("[FruitFarmer] Начинаю хоп...")
+
+    local servers = getServerListFromRobloxApi()
+    warn("[FruitFarmer] Roblox API: получено", #servers)
+    if #servers == 0 then
+        servers = getServerListFromPorru()
+        warn("[FruitFarmer] porry.store: получено", #servers)
+    end
+    local allServers = normalizeServerList(servers)
+    warn("[FruitFarmer] Подходящих серверов:", #allServers)
+
+    if #allServers == 0 then
+        visitedServers = {}
+        warn("[FruitFarmer] Все серверы посещены — сброс")
+        setStatus("Все серверы посещены — сброс")
+        hopInProgress = false
+        task.wait(1)
+        return false
+    end
+
+    local tries = 0
+    while tries < 3 and #allServers > 0 do
+        tries = tries + 1
+        local target = allServers[math.random(#allServers)]
+        visitedServers[target.id] = true
+
+        setStatus(("Хоп на %s (%d/%d)..."):format(tostring(target.id):sub(1, 8), target.playing, target.maxPlayers))
+        warn(("[FruitFarmer] Хоп на %s (%d/%d)"):format(tostring(target.id):sub(1, 8), target.playing, target.maxPlayers))
+
+        local okTp, resTp = pcall(function() return sb:InvokeServer("teleport", target.id) end)
+        warn("[FruitFarmer] teleport -> " .. tostring(okTp) .. " / " .. tostring(resTp))
+
+        if okTp and resTp ~= false and resTp ~= nil then
+            lastHopTime = os.clock()
+            setStatus("Хоп принят сервером")
+            task.wait(3)
+            hopInProgress = false
+            return true
+        end
+
+        for i, s in ipairs(allServers) do
+            if s.id == target.id then
+                table.remove(allServers, i)
+                break
+            end
+        end
+        task.wait(1)
+    end
+
+    warn("[FruitFarmer] Не удалось телепортироваться (3 попытки)")
+    setStatus("Teleport не сработал — ретрай через 3 сек")
+    hopInProgress = false
+    task.wait(3)
+    return false
+end
+
+-- ================================
+--  ESP ФРУКТОВ
+-- ================================
+local espObjects = {}
+
+local function removeESP(fruit)
+    local obj = espObjects[fruit]
+    if not obj then return end
+    if obj.highlight then obj.highlight:Destroy() end
+    if obj.label then obj.label:Destroy() end
+    espObjects[fruit] = nil
+end
+
+local function removeAllESP()
+    for fruit, obj in pairs(espObjects) do
+        if obj.highlight then obj.highlight:Destroy() end
+        if obj.label then obj.label:Destroy() end
+    end
+    espObjects = {}
+end
+
+local function createESP(fruit)
+    if espObjects[fruit] then return end
+    local obj = {}
+
+    local highlight = Instance.new("Highlight")
+    highlight.Name = "FruitESP"
+    highlight.Adornee = fruit
+    highlight.FillColor = ESP_COLOR
+    highlight.FillTransparency = 0.6
+    highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
+    highlight.OutlineTransparency = 0.2
+    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    highlight.Parent = fruit
+    obj.highlight = highlight
+
+    local billboard = Instance.new("BillboardGui")
+    billboard.Name = "FruitESPLabel"
+    billboard.Adornee = fruit
+    billboard.Size = UDim2.new(0, 140, 0, 40)
+    billboard.StudsOffset = Vector3.new(0, 3, 0)
+    billboard.AlwaysOnTop = true
+    billboard.Parent = fruit
+
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1, 0, 1, 0)
+    label.BackgroundTransparency = 1
+    label.Text = normalizeFruitName(fruit.Name)
+    label.TextColor3 = ESP_COLOR
+    label.TextStrokeTransparency = 0.4
+    label.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    label.Font = Enum.Font.GothamBold
+    label.TextSize = 14
+    label.Parent = billboard
+    obj.label = billboard
+    obj.labelText = label
+
+    espObjects[fruit] = obj
+end
+
+local function updateESP()
+    if not cfg.esp then
+        removeAllESP()
+        return
+    end
+
+    local char = player.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local myPos = root and root.Position or Vector3.new(0,0,0)
+
+    local current = {}
+    for _, obj in ipairs(game.Workspace:GetDescendants()) do
+        if obj:IsA("Tool") and isFruitObject(obj) then
+            if not isOwnedByPlayer(obj) and not isMyFruit(obj) then
+                current[obj] = true
+                if not espObjects[obj] then
+                    createESP(obj)
+                end
+                local es = espObjects[obj]
+                if es and es.labelText then
+                    local pos = obj:FindFirstChild("Handle") and obj.Handle.Position or obj.Position
+                    local dist = math.floor((pos - myPos).Magnitude)
+                    es.labelText.Text = string.format("%s [%dm]", normalizeFruitName(obj.Name), dist)
+                end
+            end
+        end
+        if obj:IsA("ProximityPrompt") then
+            local action = (obj.ActionText or ""):lower()
+            if string.find(action, "pick") then
+                local model = obj:FindFirstAncestorOfClass("Model") or obj:FindFirstAncestorOfClass("Tool")
+                if model and not isOwnedByPlayer(model) and not isMyFruit(model) then
+                    current[model] = true
+                    if not espObjects[model] then
+                        createESP(model)
+                    end
+                    local es = espObjects[model]
+                    if es and es.labelText then
+                        local pos = model.PrimaryPart and model.PrimaryPart.Position or (model:FindFirstChild("HumanoidRootPart") and model.HumanoidRootPart.Position) or Vector3.new(0,0,0)
+                        local dist = math.floor((pos - myPos).Magnitude)
+                        es.labelText.Text = string.format("%s [%dm]", normalizeFruitName(model.Name), dist)
+                    end
+                end
+            end
+        end
+    end
+
+    for fruit, _ in pairs(espObjects) do
+        if not current[fruit] or not fruit.Parent then
+            removeESP(fruit)
+        end
+    end
+end
+
+-- ================================
+--  ШРИФТЫ
+-- ================================
+local FONTS = {
+    Fantasy        = Enum.Font.Fantasy,
+    Arcade         = Enum.Font.Arcade,
+    Code           = Enum.Font.Code,
+    SciFi          = Enum.Font.SciFi,
+    GothamBold     = Enum.Font.GothamBold,
+    SourceSansBold = Enum.Font.SourceSansBold,
+    Roboto         = Enum.Font.Roboto,
+    RobotoMono     = Enum.Font.RobotoMono,
+    Legacy         = Enum.Font.Legacy,
+    Bodoni         = Enum.Font.Bodoni,
+}
+local currentFont = "Fantasy"
+local function getFont()
+    return FONTS[currentFont] or Enum.Font.Fantasy
+end
+
+local THEME = {
+    accent = Color3.fromRGB(200, 30, 40),
+    accent2 = Color3.fromRGB(120, 10, 20),
+    bgTop = Color3.fromRGB(14, 6, 10),
+    bgBottom = Color3.fromRGB(6, 2, 4),
+    blood = Color3.fromRGB(180, 20, 30),
+    bloodDark = Color3.fromRGB(90, 10, 20),
+    text = Color3.fromRGB(220, 200, 200),
+    textDim = Color3.fromRGB(140, 110, 110),
+}
+
+local function rgbColor(t, offset)
+    offset = offset or 0
+    return Color3.fromHSV((t + offset) % 1, 0.85, 1)
+end
+
+-- ================================
+--  ЧАСТИЦЫ
+-- ================================
+local function makeParticles(parentFrame, count, colorFn)
+    if PARTICLE_STYLE == "none" then return end
+    if PARTICLE_STYLE == "hearts" then
+        for i = 1, count or 8 do
+            local p = Instance.new("TextLabel")
+            p.Size = UDim2.new(0, 14, 0, 14)
+            p.BackgroundTransparency = 1
+            p.Text = math.random() > 0.5 and "♥" or "♡"
+            p.TextColor3 = colorFn and colorFn() or Color3.fromRGB(255, 100, 150)
+            p.TextTransparency = 0.3
+            p.Font = Enum.Font.GothamBold
+            p.TextSize = 12
+            p.Position = UDim2.new(math.random(), 0, math.random(), 0)
+            p.Parent = parentFrame
+            task.spawn(function()
+                while p.Parent do
+                    local newX = p.Position.X.Scale + (math.random() - 0.5) * 0.15
+                    local newY = p.Position.Y.Scale - math.random() * 0.15
+                    if newY < 0 then newY = 1 end
+                    if newX < 0 then newX = 1 end
+                    if newX > 1 then newX = 0 end
+                    p.Position = UDim2.new(newX, 0, newY, 0)
+                    p.TextTransparency = 0.3 + math.random() * 0.5
+                    task.wait(0.3 + math.random() * 0.5)
+                end
+            end)
+        end
+        return
+    end
+    for i = 1, count or 8 do
+        local p = Instance.new("Frame")
+        p.Size = UDim2.new(0, 4, 0, 4)
+        p.BackgroundColor3 = colorFn and colorFn() or Color3.fromRGB(255, 60, 40)
+        p.BackgroundTransparency = 0.3
+        p.BorderSizePixel = 0
+        p.Position = UDim2.new(math.random(), 0, math.random(), 0)
+        p.Parent = parentFrame
+        Instance.new("UICorner", p).CornerRadius = UDim.new(1, 0)
+        task.spawn(function()
+            while p.Parent do
+                local newX = p.Position.X.Scale + (math.random() - 0.5) * 0.15
+                local newY = p.Position.Y.Scale - math.random() * 0.15
+                if newY < 0 then newY = 1 end
+                if newX < 0 then newX = 1 end
+                if newX > 1 then newX = 0 end
+                p.Position = UDim2.new(newX, 0, newY, 0)
+                p.BackgroundTransparency = 0.3 + math.random() * 0.5
+                task.wait(0.3 + math.random() * 0.5)
+            end
+        end)
+    end
+end
+
+-- ================================
+--  МЕНЮ
+-- ================================
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "FERZ_SOLO_Menu"
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.Parent = pgui
+
+local function makeDraggable(guiObject)
+    local dragging, dragStart, startPos = false, nil, nil
+    guiObject.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true; dragStart = input.Position; startPos = guiObject.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+    UIS.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            guiObject.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end)
+end
+
+local toastHolder = Instance.new("Frame")
+toastHolder.Name = "ToastHolder"
+toastHolder.Size = UDim2.new(0, 220, 1, -40)
+toastHolder.Position = UDim2.new(1, -230, 0, 20)
+toastHolder.BackgroundTransparency = 1
+toastHolder.Parent = screenGui
+
+local toastLayout = Instance.new("UIListLayout")
+toastLayout.Padding = UDim.new(0, 6)
+toastLayout.VerticalAlignment = Enum.VerticalAlignment.Bottom
+toastLayout.SortOrder = Enum.SortOrder.LayoutOrder
+toastLayout.Parent = toastHolder
+
+local toastCount = 0
+local function showToast(text, color)
+    toastCount = toastCount + 1
+    local toast = Instance.new("Frame")
+    toast.Size = UDim2.new(1, 0, 0, 36)
+    toast.BackgroundColor3 = color or THEME.bgTop
+    toast.BackgroundTransparency = 0.1
+    toast.BorderSizePixel = 0
+    toast.LayoutOrder = toastCount
+    toast.Parent = toastHolder
+    Instance.new("UICorner", toast).CornerRadius = UDim.new(0, 10)
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = THEME.blood
+    stroke.Thickness = 1.5
+    stroke.Transparency = 0.3
+    stroke.Parent = toast
+
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1, -10, 1, 0)
+    label.Position = UDim2.new(0, 5, 0, 0)
+    label.BackgroundTransparency = 1
+    label.Text = text
+    label.TextColor3 = Color3.fromRGB(255, 230, 230)
+    label.Font = getFont()
+    label.TextSize = 12
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.Parent = toast
+
+    task.delay(2.5, function()
+        toast:Destroy()
+    end)
+end
+
+local hub = Instance.new("TextButton")
+hub.Name = "HubButton"
+hub.Size = UDim2.new(0, 56, 0, 56)
+hub.Position = UDim2.new(0, 20, 0, 100)
+hub.BackgroundColor3 = Color3.fromRGB(10, 4, 12)
+hub.Text = ""
+hub.BorderSizePixel = 0
+hub.AutoButtonColor = false
+hub.Active = true
+hub.Parent = screenGui
+makeDraggable(hub)
+Instance.new("UICorner", hub).CornerRadius = UDim.new(1, 0)
+
+local hubBloodGlow = Instance.new("UIStroke")
+hubBloodGlow.Color = THEME.blood
+hubBloodGlow.Thickness = 8
+hubBloodGlow.Transparency = 0.65
+hubBloodGlow.Parent = hub
+
+local hubStroke = Instance.new("UIStroke")
+hubStroke.Color = THEME.blood
+hubStroke.Thickness = 2.2
+hubStroke.Transparency = 0.05
+hubStroke.Parent = hub
+
+local hubInnerRing = Instance.new("Frame")
+hubInnerRing.Size = UDim2.new(1, -8, 1, -8)
+hubInnerRing.Position = UDim2.new(0, 4, 0, 4)
+hubInnerRing.BackgroundTransparency = 1
+hubInnerRing.Active = false
+hubInnerRing.Parent = hub
+Instance.new("UICorner", hubInnerRing).CornerRadius = UDim.new(1, 0)
+local ringStroke = Instance.new("UIStroke")
+ringStroke.Color = THEME.bloodDark
+ringStroke.Thickness = 1.2
+ringStroke.Transparency = 0.4
+ringStroke.Parent = hubInnerRing
+
+local hubGrad = Instance.new("UIGradient")
+hubGrad.Color = ColorSequence.new{
+    ColorSequenceKeypoint.new(0, Color3.fromRGB(80, 10, 30)),
+    ColorSequenceKeypoint.new(0.5, Color3.fromRGB(30, 6, 20)),
+    ColorSequenceKeypoint.new(1, Color3.fromRGB(10, 4, 12)),
+}
+hubGrad.Rotation = 135
+hubGrad.Parent = hub
+
+local hubLetter = Instance.new("TextLabel")
+hubLetter.Size = UDim2.new(1, 0, 1, 0)
+hubLetter.BackgroundTransparency = 1
+hubLetter.Text = "F"
+hubLetter.TextColor3 = Color3.fromRGB(255, 80, 80)
+hubLetter.Font = Enum.Font.GothamBlack
+hubLetter.TextSize = 26
+hubLetter.Parent = hub
+local hubLetterStroke = Instance.new("UIStroke")
+hubLetterStroke.Color = Color3.fromRGB(120, 10, 20)
+hubLetterStroke.Thickness = 2
+hubLetterStroke.Transparency = 0.1
+hubLetterStroke.Parent = hubLetter
+
+makeParticles(hub, 10, function() return Color3.fromRGB(255, 100, 150) end)
+
+task.spawn(function()
+    while hub.Parent do
+        Tween:Create(hub, TweenInfo.new(1.2, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), {
+            Size = UDim2.new(0, 61, 0, 61)
+        }):Play()
+        Tween:Create(hubBloodGlow, TweenInfo.new(1.2), {Transparency = 0.35}):Play()
+        task.wait(1.2)
+        Tween:Create(hub, TweenInfo.new(1.2, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), {
+            Size = UDim2.new(0, 56, 0, 56)
+        }):Play()
+        Tween:Create(hubBloodGlow, TweenInfo.new(1.2), {Transparency = 0.65}):Play()
+        task.wait(1.2)
+    end
+end)
+
+task.spawn(function()
+    while hub.Parent do
+        hubLetter.TextColor3 = Color3.fromRGB(255, 80, 80)
+        task.wait(0.7)
+        hubLetter.TextColor3 = Color3.fromRGB(200, 40, 40)
+        task.wait(0.7)
+    end
+end)
+
+local panel = Instance.new("Frame")
+panel.Name = "MainPanel"
+panel.Size = UDim2.new(0, 440, 0, 250)
+panel.Position = UDim2.new(0.5, -220, 0.5, -125)
+panel.BackgroundColor3 = THEME.bgTop
+panel.BackgroundTransparency = 0.08
+panel.BorderSizePixel = 0
+panel.Active = true
+panel.Visible = false
+panel.Parent = screenGui
+Instance.new("UICorner", panel).CornerRadius = UDim.new(0, 16)
+makeDraggable(panel)
+
+local panelGlow = Instance.new("UIStroke")
+panelGlow.Color = THEME.blood
+panelGlow.Thickness = 9
+panelGlow.Transparency = 0.7
+panelGlow.Parent = panel
+
+local panelStroke = Instance.new("UIStroke")
+panelStroke.Color = THEME.blood
+panelStroke.Thickness = 2.5
+panelStroke.Transparency = 0.1
+panelStroke.Parent = panel
+
+local panelInner = Instance.new("Frame")
+panelInner.Size = UDim2.new(1, -8, 1, -8)
+panelInner.Position = UDim2.new(0, 4, 0, 4)
+panelInner.BackgroundTransparency = 1
+panelInner.Active = false
+panelInner.Parent = panel
+Instance.new("UICorner", panelInner).CornerRadius = UDim.new(0, 12)
+local innerStroke = Instance.new("UIStroke")
+innerStroke.Color = THEME.bloodDark
+innerStroke.Thickness = 1
+innerStroke.Transparency = 0.5
+innerStroke.Parent = panelInner
+
+local panelGrad = Instance.new("UIGradient")
+panelGrad.Color = ColorSequence.new{
+    ColorSequenceKeypoint.new(0, THEME.bgTop),
+    ColorSequenceKeypoint.new(1, THEME.bgBottom),
+}
+panelGrad.Rotation = 90
+panelGrad.Parent = panel
+
+makeParticles(panel, 12, function() return Color3.fromRGB(255, 100, 150) end)
+
+local tabBar = Instance.new("Frame")
+tabBar.Size = UDim2.new(1, -20, 0, 26)
+tabBar.Position = UDim2.new(0, 10, 0, 10)
+tabBar.BackgroundTransparency = 1
+tabBar.Parent = panel
+
+local tabButtons = {}
+local tabStrokes = {}
+local activeTab = "main"
+
+local function setTabActive(name)
+    activeTab = name
+    for n, btn in pairs(tabButtons) do
+        local stroke = tabStrokes[n]
+        if n == name then
+            btn.BackgroundColor3 = THEME.accent2
+            btn.TextColor3 = Color3.fromRGB(255, 230, 230)
+            if stroke then
+                stroke.Color = THEME.blood
+                stroke.Transparency = 0.05
+            end
+        else
+            btn.BackgroundColor3 = THEME.bgBottom
+            btn.TextColor3 = THEME.textDim
+            if stroke then
+                stroke.Color = THEME.bloodDark
+                stroke.Transparency = 0.5
+            end
+        end
+    end
+end
+
+local function makeTab(labelText, name, order)
+    local tab = Instance.new("TextButton")
+    tab.Size = UDim2.new(0, 88, 0, 24)
+    tab.Position = UDim2.new(0, (order - 1) * 92, 0, 0)
+    tab.BackgroundColor3 = THEME.bgBottom
+    tab.Text = labelText
+    tab.TextColor3 = THEME.textDim
+    tab.Font = getFont()
+    tab.TextSize = 12
+    tab.BorderSizePixel = 0
+    tab.AutoButtonColor = false
+    tab.Parent = tabBar
+    Instance.new("UICorner", tab).CornerRadius = UDim.new(0, 8)
+    local s = Instance.new("UIStroke")
+    s.Color = THEME.bloodDark
+    s.Thickness = 1
+    s.Transparency = 0.5
+    s.Parent = tab
+
+    tab.MouseButton1Down:Connect(function()
+        tab.BackgroundColor3 = Color3.fromRGB(120, 20, 30)
+    end)
+    tab.MouseButton1Up:Connect(function()
+        if activeTab == name then
+            tab.BackgroundColor3 = THEME.accent2
+        else
+            tab.BackgroundColor3 = THEME.bgBottom
+        end
+    end)
+    tabButtons[name] = tab
+    tabStrokes[name] = s
+    return tab
+end
+
+local tabMain     = makeTab("Main", "main", 1)
+local tabSettings = makeTab("Settings", "settings", 2)
+local tabInfo     = makeTab("Info", "info", 3)
+local tabCredits  = makeTab("Credits", "credits", 4)
+
+local mainContent = Instance.new("Frame")
+mainContent.Size = UDim2.new(1, -20, 1, -44)
+mainContent.Position = UDim2.new(0, 10, 0, 42)
+mainContent.BackgroundTransparency = 1
+mainContent.Parent = panel
+
+local statusLabel = Instance.new("TextLabel")
+statusLabel.Size = UDim2.new(1, 0, 0, 16)
+statusLabel.Position = UDim2.new(0, 0, 0, 0)
+statusLabel.BackgroundTransparency = 1
+statusLabel.Text = "Status: idle..."
+statusLabel.TextColor3 = THEME.text
+statusLabel.Font = getFont()
+statusLabel.TextSize = 11
+statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+statusLabel.Parent = mainContent
+
+function setStatus(text)
+    statusLabel.Text = "Status: " .. text
+end
+
+local timerLabel = Instance.new("TextLabel")
+timerLabel.Size = UDim2.new(1, 0, 0, 16)
+timerLabel.Position = UDim2.new(0, 0, 0, 18)
+timerLabel.BackgroundTransparency = 1
+timerLabel.Text = "Next fruit: ~—"
+timerLabel.TextColor3 = THEME.accent
+timerLabel.Font = getFont()
+timerLabel.TextSize = 11
+timerLabel.TextXAlignment = Enum.TextXAlignment.Left
+timerLabel.Parent = mainContent
+
+local function makeToggleButton(labelText, key, xPos, yPos, width)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0, width, 0, 34)
+    btn.Position = UDim2.new(0, xPos, 0, yPos)
+    btn.BackgroundColor3 = THEME.bgBottom
+    btn.TextColor3 = Color3.fromRGB(255, 230, 230)
+    btn.Font = getFont()
+    btn.TextSize = 13
+    btn.BorderSizePixel = 0
+    btn.AutoButtonColor = false
+    btn.Parent = mainContent
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 10)
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = THEME.bloodDark
+    stroke.Thickness = 1.5
+    stroke.Transparency = 0.5
+    stroke.Parent = btn
+    local function refresh()
+        btn.Text = labelText .. ": " .. (cfg[key] and "ON" or "OFF")
+        if cfg[key] then
+            btn.BackgroundColor3 = Color3.fromRGB(50, 120, 70)
+            stroke.Color = Color3.fromRGB(100, 220, 130)
+        else
+            btn.BackgroundColor3 = THEME.bgBottom
+            stroke.Color = THEME.blood
+        end
+    end
+    btn.MouseButton1Down:Connect(function()
+        btn.BackgroundColor3 = Color3.fromRGB(90, 30, 40)
+    end)
+    btn.MouseButton1Up:Connect(function()
+        refresh()
+    end)
+    btn.MouseButton1Click:Connect(function()
+        cfg[key] = not cfg[key]
+        refresh()
+        saveConfig()
+    end)
+    refresh()
+    return btn
+end
+
+makeToggleButton("Farm", "enabled", 0, 42, 200)
+makeToggleButton("Storage", "autoStorage", 210, 42, 200)
+
+local hopBtn = Instance.new("TextButton")
+hopBtn.Size = UDim2.new(0, 200, 0, 34)
+hopBtn.Position = UDim2.new(0, 0, 0, 82)
+hopBtn.BackgroundColor3 = THEME.accent2
+hopBtn.Text = "⚡ HOP"
+hopBtn.TextColor3 = Color3.fromRGB(255, 230, 230)
+hopBtn.Font = getFont()
+hopBtn.TextSize = 13
+hopBtn.BorderSizePixel = 0
+hopBtn.AutoButtonColor = false
+hopBtn.Parent = mainContent
+Instance.new("UICorner", hopBtn).CornerRadius = UDim.new(0, 10)
+local hopStroke = Instance.new("UIStroke")
+hopStroke.Color = THEME.blood
+hopStroke.Thickness = 1.5
+hopStroke.Parent = hopBtn
+hopBtn.MouseButton1Down:Connect(function()
+    hopBtn.BackgroundColor3 = Color3.fromRGB(180, 40, 60)
+end)
+hopBtn.MouseButton1Up:Connect(function()
+    hopBtn.BackgroundColor3 = THEME.accent2
+end)
+hopBtn.MouseButton1Click:Connect(function()
+    hopBtn.Text = "⏳..."
+    showToast("Server Hop...", THEME.accent2)
+    serverHop()
+    task.delay(2, function() hopBtn.Text = "⚡ HOP" end)
+end)
+
+local stopBtn = Instance.new("TextButton")
+stopBtn.Size = UDim2.new(0, 200, 0, 34)
+stopBtn.Position = UDim2.new(0, 210, 0, 82)
+stopBtn.BackgroundColor3 = THEME.blood
+stopBtn.Text = "⛔ STOP"
+stopBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+stopBtn.Font = getFont()
+stopBtn.TextSize = 13
+stopBtn.BorderSizePixel = 0
+stopBtn.AutoButtonColor = false
+stopBtn.Parent = mainContent
+Instance.new("UICorner", stopBtn).CornerRadius = UDim.new(0, 10)
+local stopStroke = Instance.new("UIStroke")
+stopStroke.Color = Color3.fromRGB(255, 90, 90)
+stopStroke.Thickness = 1.5
+stopStroke.Parent = stopBtn
+stopBtn.MouseButton1Down:Connect(function()
+    stopBtn.BackgroundColor3 = Color3.fromRGB(230, 60, 60)
+end)
+stopBtn.MouseButton1Up:Connect(function()
+    stopBtn.BackgroundColor3 = THEME.blood
+end)
+stopBtn.MouseButton1Click:Connect(function()
+    cfg.enabled = false
+    cfg.autoStorage = false
+    cfg.autoHop = false
+    saveConfig()
+    setStatus("FULL STOP")
+    warn("[FruitFarmer] Полный стоп")
+    hopBtn.Text = "⚡ HOP"
+    showToast("Full stop", Color3.fromRGB(120, 30, 30))
+end)
+
+local settingsContent = Instance.new("Frame")
+settingsContent.Size = UDim2.new(1, -20, 1, -44)
+settingsContent.Position = UDim2.new(0, 10, 0, 42)
+settingsContent.BackgroundTransparency = 1
+settingsContent.Visible = false
+settingsContent.Parent = panel
+
+local function makeSettingsToggle(labelText, key, xPos, yPos, width)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0, width, 0, 30)
+    btn.Position = UDim2.new(0, xPos, 0, yPos)
+    btn.BackgroundColor3 = THEME.bgBottom
+    btn.TextColor3 = Color3.fromRGB(255, 230, 230)
+    btn.Font = getFont()
+    btn.TextSize = 11
+    btn.BorderSizePixel = 0
+    btn.AutoButtonColor = false
+    btn.Parent = settingsContent
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = THEME.bloodDark
+    stroke.Thickness = 1.5
+    stroke.Transparency = 0.5
+    stroke.Parent = btn
+    local function refresh()
+        btn.Text = labelText .. ": " .. (cfg[key] and "ON" or "OFF")
+        if cfg[key] then
+            btn.BackgroundColor3 = Color3.fromRGB(50, 120, 70)
+            stroke.Color = Color3.fromRGB(100, 220, 130)
+        else
+            btn.BackgroundColor3 = THEME.bgBottom
+            stroke.Color = THEME.blood
+        end
+    end
+    btn.MouseButton1Down:Connect(function()
+        btn.BackgroundColor3 = Color3.fromRGB(90, 30, 40)
+    end)
+    btn.MouseButton1Up:Connect(function()
+        refresh()
+    end)
+    btn.MouseButton1Click:Connect(function()
+        cfg[key] = not cfg[key]
+        refresh()
+        saveConfig()
+    end)
+    refresh()
+    return btn
+end
+
+makeSettingsToggle("Anti-AFK", "antiAfk", 0, 0, 200)
+makeSettingsToggle("Auto-Hop", "autoHop", 210, 0, 200)
+makeSettingsToggle("Stop in combat", "stopInCombat", 0, 36, 200)
+makeSettingsToggle("Stop low HP", "stopLowHp", 210, 36, 200)
+makeSettingsToggle("Admin check", "adminCheck", 0, 72, 200)
+makeSettingsToggle("ESP Fruits", "esp", 210, 72, 200)
+
+local infoContent = Instance.new("Frame")
+infoContent.Size = UDim2.new(1, -20, 1, -44)
+infoContent.Position = UDim2.new(0, 10, 0, 42)
+infoContent.BackgroundTransparency = 1
+infoContent.Visible = false
+infoContent.Parent = panel
+
+local pingLabel = Instance.new("TextLabel")
+pingLabel.Size = UDim2.new(1, 0, 0, 20)
+pingLabel.Position = UDim2.new(0, 0, 0, 0)
+pingLabel.BackgroundTransparency = 1
+pingLabel.Text = "Ping: —"
+pingLabel.TextColor3 = THEME.text
+pingLabel.Font = getFont()
+pingLabel.TextSize = 13
+pingLabel.TextXAlignment = Enum.TextXAlignment.Left
+pingLabel.Parent = infoContent
+
+local fpsLabel = Instance.new("TextLabel")
+fpsLabel.Size = UDim2.new(1, 0, 0, 20)
+fpsLabel.Position = UDim2.new(0, 0, 0, 26)
+fpsLabel.BackgroundTransparency = 1
+fpsLabel.Text = "FPS: —"
+fpsLabel.TextColor3 = THEME.text
+fpsLabel.Font = getFont()
+fpsLabel.TextSize = 13
+fpsLabel.TextXAlignment = Enum.TextXAlignment.Left
+fpsLabel.Parent = infoContent
+
+local hpLabel = Instance.new("TextLabel")
+hpLabel.Size = UDim2.new(1, 0, 0, 20)
+hpLabel.Position = UDim2.new(0, 0, 0, 52)
+hpLabel.BackgroundTransparency = 1
+hpLabel.Text = "Health: —"
+hpLabel.TextColor3 = THEME.text
+hpLabel.Font = getFont()
+hpLabel.TextSize = 13
+hpLabel.TextXAlignment = Enum.TextXAlignment.Left
+hpLabel.Parent = infoContent
+
+local adminLabel = Instance.new("TextLabel")
+adminLabel.Size = UDim2.new(1, 0, 0, 20)
+adminLabel.Position = UDim2.new(0, 0, 0, 78)
+adminLabel.BackgroundTransparency = 1
+adminLabel.Text = "Admin: —"
+adminLabel.TextColor3 = THEME.text
+adminLabel.Font = getFont()
+adminLabel.TextSize = 13
+adminLabel.TextXAlignment = Enum.TextXAlignment.Left
+adminLabel.Parent = infoContent
+
+local creditsContent = Instance.new("Frame")
+creditsContent.Size = UDim2.new(1, -20, 1, -44)
+creditsContent.Position = UDim2.new(0, 10, 0, 42)
+creditsContent.BackgroundTransparency = 1
+creditsContent.Visible = false
+creditsContent.Parent = panel
+
+local creditsLabel = Instance.new("TextLabel")
+creditsLabel.Size = UDim2.new(1, 0, 0, 24)
+creditsLabel.Position = UDim2.new(0, 0, 0, 0)
+creditsLabel.BackgroundTransparency = 1
+creditsLabel.Text = "Credits by " .. CREATOR
+creditsLabel.TextColor3 = THEME.accent
+creditsLabel.Font = getFont()
+creditsLabel.TextSize = 16
+creditsLabel.TextXAlignment = Enum.TextXAlignment.Left
+creditsLabel.Parent = creditsContent
+
+local creditsSub = Instance.new("TextLabel")
+creditsSub.Size = UDim2.new(1, 0, 0, 18)
+creditsSub.Position = UDim2.new(0, 0, 0, 28)
+creditsSub.BackgroundTransparency = 1
+creditsSub.Text = "Fruit Farmer • Blox Fruits"
+creditsSub.TextColor3 = THEME.textDim
+creditsSub.Font = getFont()
+creditsSub.TextSize = 11
+creditsSub.TextXAlignment = Enum.TextXAlignment.Left
+creditsSub.Parent = creditsContent
+
+local fontBtn = Instance.new("TextButton")
+fontBtn.Size = UDim2.new(0, 200, 0, 30)
+fontBtn.Position = UDim2.new(0, 0, 0, 56)
+fontBtn.BackgroundColor3 = THEME.bgBottom
+fontBtn.Text = "✎ Font: " .. currentFont
+fontBtn.TextColor3 = Color3.fromRGB(255, 230, 230)
+fontBtn.Font = getFont()
+fontBtn.TextSize = 11
+fontBtn.BorderSizePixel = 0
+fontBtn.AutoButtonColor = false
+fontBtn.Parent = creditsContent
+Instance.new("UICorner", fontBtn).CornerRadius = UDim.new(0, 8)
+local fontBtnStroke = Instance.new("UIStroke")
+fontBtnStroke.Color = THEME.blood
+fontBtnStroke.Thickness = 1.5
+fontBtnStroke.Parent = fontBtn
+local fontBtnGlow = Instance.new("UIStroke")
+fontBtnGlow.Color = THEME.bloodDark
+fontBtnGlow.Thickness = 5
+fontBtnGlow.Transparency = 0.75
+fontBtnGlow.Parent = fontBtn
+
+local fontNames = {"Fantasy", "Arcade", "Code", "SciFi", "GothamBold", "SourceSansBold", "Roboto", "RobotoMono", "Legacy", "Bodoni"}
+local fontIndex = 1
+fontBtn.MouseButton1Click:Connect(function()
+    fontIndex = (fontIndex % #fontNames) + 1
+    currentFont = fontNames[fontIndex]
+    fontBtn.Text = "✎ Font: " .. currentFont
+    for _, d in ipairs(screenGui:GetDescendants()) do
+        if d:IsA("TextLabel") or d:IsA("TextButton") then d.Font = getFont() end
+    end
+end)
+
+local function hideAll()
+    mainContent.Visible = false
+    settingsContent.Visible = false
+    infoContent.Visible = false
+    creditsContent.Visible = false
+end
+
+local function showTab(which)
+    hideAll()
+    if which == "main" then mainContent.Visible = true
+    elseif which == "settings" then settingsContent.Visible = true
+    elseif which == "info" then infoContent.Visible = true
+    elseif which == "credits" then creditsContent.Visible = true end
+end
+
+local function switchTab(name)
+    setTabActive(name)
+    showTab(name)
+end
+
+tabMain.MouseButton1Click:Connect(function() switchTab("main") end)
+tabSettings.MouseButton1Click:Connect(function() switchTab("settings") end)
+tabInfo.MouseButton1Click:Connect(function() switchTab("info") end)
+tabCredits.MouseButton1Click:Connect(function() switchTab("credits") end)
+
+setTabActive("main")
+
+hub.MouseButton1Click:Connect(function()
+    panel.Visible = not panel.Visible
+end)
+
+local statHolder = Instance.new("Frame")
+statHolder.Size = UDim2.new(0, 140, 0, 52)
+statHolder.Position = UDim2.new(0, 20, 0, 20)
+statHolder.BackgroundTransparency = 1
+statHolder.Parent = screenGui
+
+local statFruit = Instance.new("TextLabel")
+statFruit.Size = UDim2.new(1, 0, 0, 16)
+statFruit.Position = UDim2.new(0, 0, 0, 0)
+statFruit.BackgroundTransparency = 1
+statFruit.Text = "Fruit: none"
+statFruit.TextColor3 = rgbColor(0, 0)
+statFruit.Font = getFont()
+statFruit.TextSize = 14
+statFruit.TextXAlignment = Enum.TextXAlignment.Left
+statFruit.Parent = statHolder
+
+local statFps = Instance.new("TextLabel")
+statFps.Size = UDim2.new(1, 0, 0, 16)
+statFps.Position = UDim2.new(0, 0, 0, 18)
+statFps.BackgroundTransparency = 1
+statFps.Text = "FPS: —"
+statFps.TextColor3 = rgbColor(0, 0.33)
+statFps.Font = getFont()
+statFps.TextSize = 14
+statFps.TextXAlignment = Enum.TextXAlignment.Left
+statFps.Parent = statHolder
+
+local statPing = Instance.new("TextLabel")
+statPing.Size = UDim2.new(1, 0, 0, 16)
+statPing.Position = UDim2.new(0, 0, 0, 36)
+statPing.BackgroundTransparency = 1
+statPing.Text = "Ping: —"
+statPing.TextColor3 = rgbColor(0, 0.66)
+statPing.Font = getFont()
+statPing.TextSize = 14
+statPing.TextXAlignment = Enum.TextXAlignment.Left
+statPing.Parent = statHolder
+
+task.spawn(function()
+    while true do
+        task.wait(270)
+        if cfg.enabled and cfg.antiAfk then
+            local char = player.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if hum and hum.Health > 0 then hum.Jump = true end
+        end
+    end
+end)
+
+local fpsFrames = 0
+local fpsLast = os.clock()
+local currentFps = 0
+
+task.spawn(function()
+    while true do
+        task.wait(0.5)
+        local fruit = findFruit()
+        if fruit then
+            fruitSeenAt = os.clock()
+            timerLabel.Text = "Fruit on map: " .. fruit.Name
+            timerLabel.TextColor3 = Color3.fromRGB(80, 220, 120)
+        else
+            local now = os.clock()
+            if fruitSeenAt then lastEmptyAt = now; fruitSeenAt = nil end
+            local elapsed = now - lastEmptyAt
+            local remain = math.max(0, cfg.respawnEstimate - elapsed)
+            local text = remain <= 0 and "No fruits" or string.format("No fruits (~%d sec)", math.ceil(remain))
+            timerLabel.Text = text
+            timerLabel.TextColor3 = THEME.accent
+        end
+
+        local ping = 0
+        pcall(function()
+            local item = Stats.Network.ServerStatsItem["Data Ping"]
+            if item then ping = math.floor(item:GetValue()) end
+        end)
+
+        local now2 = os.clock()
+        if now2 - fpsLast >= 0.5 then
+            currentFps = math.floor(fpsFrames / (now2 - fpsLast))
+            fpsFrames = 0
+            fpsLast = now2
+        end
+
+        local fruitNow = findFruit()
+        statFruit.Text = "Fruit: " .. (fruitNow and fruitNow.Name or "none")
+        statFps.Text = "FPS: " .. currentFps
+        statPing.Text = "Ping: " .. ping .. " ms"
+
+        pingLabel.Text = "Ping: " .. ping .. " ms"
+        pingLabel.TextColor3 = ping > 200 and Color3.fromRGB(255, 90, 90)
+            or ping > 100 and Color3.fromRGB(255, 215, 0)
+            or Color3.fromRGB(80, 220, 120)
+
+        fpsLabel.Text = "FPS: " .. currentFps
+        fpsLabel.TextColor3 = currentFps >= 50 and Color3.fromRGB(80, 220, 120)
+            or currentFps >= 30 and Color3.fromRGB(255, 215, 0)
+            or Color3.fromRGB(255, 90, 90)
+
+        local char = player.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        local hpPct = 100
+        if hum then hpPct = math.floor(hum.Health / hum.MaxHealth * 100) end
+        hpLabel.Text = "Health: " .. hpPct .. "%"
+        hpLabel.TextColor3 = hpPct >= 60 and Color3.fromRGB(80, 220, 120)
+            or hpPct >= 30 and Color3.fromRGB(255, 215, 0)
+            or Color3.fromRGB(255, 90, 90)
+
+        local adminFound, adminName = false, nil
+        if cfg.adminCheck then adminFound, adminName = hasAdminInServer() end
+        if adminFound then
+            adminLabel.Text = "Admin: " .. tostring(adminName)
+            adminLabel.TextColor3 = Color3.fromRGB(255, 90, 90)
+        else
+            adminLabel.Text = "Admin: none"
+            adminLabel.TextColor3 = Color3.fromRGB(80, 220, 120)
+        end
+
+        isPaused = false
+        pauseReason = ""
+        if cfg.stopInCombat and char and char:GetAttribute("InCombat") then
+            isPaused = true; pauseReason = "In combat — pause"
+        elseif cfg.stopLowHp and hpPct < cfg.stopLowHpPct then
+            isPaused = true; pauseReason = "HP < " .. cfg.stopLowHpPct .. "% — pause"
+        elseif cfg.adminCheck and adminFound then
+            isPaused = true; pauseReason = "Admin in server — stop"
+        end
+    end
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(0.1)
+        local t = tick() % 1
+        statFruit.TextColor3 = rgbColor(t, 0.0)
+        statFps.TextColor3 = rgbColor(t, 0.33)
+        statPing.TextColor3 = rgbColor(t, 0.66)
+    end
+end)
+
+task.spawn(function()
+    while true do
+        task.wait()
+        fpsFrames = fpsFrames + 1
+    end
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(0.3)
+        updateESP()
+    end
+end)
+
+task.spawn(function()
+    if not player.Character then player.CharacterAdded:Wait() end
+    refreshOwnedFruits()
+    warn("[FruitFarmer] Скрипт запущен, v8.8")
+
+    while true do
+        if not cfg.enabled then
+            setStatus("Auto-farm disabled")
+            task.wait(1)
+        elseif isPaused then
+            setStatus(pauseReason)
+            task.wait(2)
+        else
+            local fruit, prompt = findFruit()
+            if fruit then
+                setStatus("Found: " .. fruit.Name)
+                showToast("Found: " .. fruit.Name, THEME.accent2)
+                local ok = collectAndConfirm(fruit, prompt)
+                task.wait(1)
+                if ok then
+                    showToast("Fruit collected!", Color3.fromRGB(40, 80, 50))
+                else
+                    setStatus("Not collected — retrying")
+                    showToast("Fruit not collected", Color3.fromRGB(120, 30, 30))
+                    task.wait(3)
+                end
+            else
+                setStatus("No fruits — scanning...")
+                local scanTime = 0
+                while scanTime < cfg.hopScanTime do
+                    task.wait(0.2)
+                    scanTime = scanTime + 0.2
+                    if findFruit() then break end
+                end
+                if findFruit() then
+                    -- появится на следующей итерации
+                elseif cfg.autoHop then
+                    setStatus("No fruits — hopping...")
+                    showToast("No fruits — hopping", THEME.accent2)
+                    serverHop()
+                    task.wait(0.5)
+                else
+                    setStatus("No fruits (auto-hop OFF) — waiting...")
+                    task.wait(3)
+                end
+            end
+        end
+    end
+end)
